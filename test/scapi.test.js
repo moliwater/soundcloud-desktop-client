@@ -70,3 +70,35 @@ for (const [name, siteId] of [['the id check fails', () => null], ['the sign-in 
     assert.ok(!calls.some((c) => c.method === 'PUT'));
   });
 }
+
+const check = (type) => [403, { url: `https://geo.captcha-delivery.com/captcha/?cid=1&t=${type}&s=2` }];
+const ME = { kind: 'user', id: 7, username: 'Me' };
+
+test('a like opens the check as something the user asked for, then goes through', async () => {
+  let human = false;
+  const asked = [];
+  const { scapi } = start({ siteId: () => OLD, api: (c) => (c.method === 'GET' ? [200, ME] : human ? [200, ''] : check('fe')) });
+  scapi.onChallenge(async (_partition, _url, byUser) => (asked.push(byUser), (human = true)));
+  assert.strictEqual(await scapi.call('setLike', [1, true]), true);
+  assert.deepStrictEqual(asked, [true]);
+});
+
+test('a plain block opens no check window and says so', async () => {
+  const { scapi } = start({ siteId: () => OLD, api: (c) => (c.method === 'GET' ? [200, ME] : check('bv')) });
+  scapi.onChallenge(() => assert.fail('opened a check that cannot be passed'));
+  await assert.rejects(scapi.call('setLike', [1, true]), /\[REFUSED\]/);
+});
+
+test('play history never opens the check, and pauses until it is passed', async () => {
+  let human = false;
+  const { scapi, calls } = start({ siteId: () => OLD, api: (c) => (c.method === 'GET' ? [200, ME] : human ? [200, ''] : check('fe')) });
+  scapi.onChallenge(() => assert.fail('opened without the user asking'));
+  await scapi.call('recordPlay', [1]);
+  await scapi.call('recordPlay', [2]);
+  assert.strictEqual(calls.length, 1);
+  scapi.onChallenge(async () => (human = true));
+  await scapi.call('setLike', [1, true]);
+  calls.length = 0;
+  await scapi.call('recordPlay', [3]);
+  assert.strictEqual(calls.length, 1);
+});

@@ -990,14 +990,14 @@ let challengeWin = null;
 let challengePromise = null;
 let challengeSkippedAt = 0;
 
-function solveChallenge(partition, url) {
+function solveChallenge(partition, url, asked) {
   if (challengeWin && !challengeWin.isDestroyed()) {
     challengeWin.focus();
     return challengePromise;
   }
   if (!isChallenge(url)) return Promise.resolve(false);
   // Closed without finishing a moment ago: don't keep popping it up.
-  if (Date.now() - challengeSkippedAt < 60 * 1000) return Promise.resolve(false);
+  if (!asked && Date.now() - challengeSkippedAt < 60 * 1000) return Promise.resolve(false);
   const ses = session.fromPartition(partition);
   challengeWin = new BrowserWindow({
     width: 480,
@@ -1026,12 +1026,16 @@ function solveChallenge(partition, url) {
       if (!win.isDestroyed()) win.close();
       resolve(ok);
     };
-    const onCookie = (_e, c, _cause, removed) => {
-      if (removed || c.name !== 'datadome' || !/soundcloud\.com$/.test(c.domain.replace(/^\./, ''))) return;
+    const passed = () => {
       renewed = true;
       setTimeout(() => finish(true), 400);
     };
-    ses.cookies.on('changed', onCookie);
+    // Any answer from SoundCloud can renew this cookie, so on its own it does
+    // not prove the check was passed: only used when the answer can't be read.
+    const onCookie = (_e, c, _cause, removed) => {
+      if (removed || c.name !== 'datadome' || !/soundcloud\.com$/.test(c.domain.replace(/^\./, ''))) return;
+      passed();
+    };
     // The check page hands the new cookie to soundcloud.com through its
     // answer; outside SoundCloud's page nothing picks it up, so read it here.
     try {
@@ -1045,7 +1049,7 @@ function solveChallenge(partition, url) {
         try {
           const r = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
           const text = r.base64Encoded ? Buffer.from(r.body, 'base64').toString('utf8') : r.body;
-          const m = text.match(/datadome=([^;"\\\s]+)/);
+          const m = text.match(/datadome=([^;"'\\\s]{20,})/); // a real value, not page code
           if (m) {
             await ses.cookies.set({
               url: 'https://soundcloud.com',
@@ -1057,14 +1061,19 @@ function solveChallenge(partition, url) {
               sameSite: 'lax',
               expirationDate: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
             });
+            passed();
           }
         } catch {
           /* not a body we can read */
         }
       });
     } catch {
-      /* debugger unavailable: rely on the page setting the cookie */
+      ses.cookies.on('changed', onCookie);
     }
+    // Some checks send you on to SoundCloud once they are passed.
+    wc.on('did-navigate', (_e, to) => {
+      if (isSoundCloud(to)) passed();
+    });
     win.on('closed', () => {
       challengeWin = null;
       if (!renewed) challengeSkippedAt = Date.now();

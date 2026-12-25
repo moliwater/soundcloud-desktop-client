@@ -87,7 +87,8 @@ function prepare(partition) {
 }
 
 // Set by the main process: shows SoundCloud's "are you human" check in a
-// window and resolves true once it is passed.
+// window and resolves true once it is passed. Its third argument says whether
+// the user asked for this (a like, a comment), not just a page loading.
 let challengeHandler = null;
 const onChallenge = (fn) => {
   challengeHandler = fn;
@@ -210,10 +211,12 @@ async function send(partition, url, init, viaPage) {
 const withClientId = (url, id) =>
   /[?&]client_id=/.test(url) ? url.replace(/([?&])client_id=[^&#]*/, `$1client_id=${id}`) : url + (url.includes('?') ? '&' : '?') + `client_id=${id}`;
 
+let historyPausedUntil = 0; // see recordPlay
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function request(pathOrUrl, opts = {}) {
-  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0, signedInOnly = false } = opts;
+  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0, signedInOnly = false, background = false } = opts;
   const again = (patch) => request(pathOrUrl, { ...opts, method, auth, retry, verified, viaPage, partition, attempt, ...patch });
   const id = await getClientId();
   const url = withClientId(pathOrUrl.startsWith('http') ? pathOrUrl : API + pathOrUrl, id);
@@ -268,10 +271,13 @@ async function request(pathOrUrl, opts = {}) {
     const m = res.text.match(/https:\\?\/\\?\/[a-z0-9.-]*captcha-delivery\.com[^"\s]*/i);
     if (m) {
       const captcha = m[0].replace(/\\\//g, '/');
-      if (!verified && challengeHandler && (await challengeHandler(partition, captcha))) {
+      // "t=bv" is a plain block: its page has no check that could be passed.
+      const refused = /[?&]t=bv(&|$)/.test(captcha);
+      if (!refused && !verified && !background && challengeHandler && (await challengeHandler(partition, captcha, isWrite))) {
+        historyPausedUntil = 0;
         return again({ verified: true });
       }
-      const err = new Error(`SoundCloud returned ${res.status} [BLOCKED]`);
+      const err = new Error(`SoundCloud returned ${res.status} [${refused ? 'REFUSED' : 'BLOCKED'}]`);
       err.status = res.status;
       err.code = 'BLOCKED';
       throw err;
@@ -783,8 +789,12 @@ const methods = {
   },
 
   async recordPlay(trackId) {
-    if (!(await getToken())) return;
-    await request('/me/play-history', { method: 'POST', body: { track_urn: `soundcloud:tracks:${trackId}` } }).catch(() => {});
+    if (Date.now() < historyPausedUntil || !(await getToken())) return;
+    // Nobody clicked anything, so never open the check window for this, and
+    // stop for a while when blocked: refused requests keep the block going.
+    await request('/me/play-history', { method: 'POST', body: { track_urn: `soundcloud:tracks:${trackId}` }, background: true }).catch((e) => {
+      if (e.code === 'BLOCKED') historyPausedUntil = Date.now() + 30 * 60 * 1000;
+    });
   },
 };
 
