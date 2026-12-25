@@ -834,6 +834,7 @@ async function toggleLike(id) {
 function failReason(err) {
   const m = String((err && err.message) || '');
   if (/BLOCKED/.test(m)) return 'SoundCloud wants a quick check that you are a person. Try again and finish the check in the window that opens.';
+  if (/REFUSED/.test(m)) return 'SoundCloud is refusing changes from your internet connection for now. Wait a while and try again; if you use a VPN, turn it off.';
   const status = (m.match(/returned (\d{3})/) || [])[1];
   if (status === '401') return 'Your sign-in has expired.';
   if (status === '429') return 'SoundCloud says too many requests. Wait a minute and try again.';
