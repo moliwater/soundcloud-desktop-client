@@ -129,6 +129,8 @@ async function discoverClientId() {
 }
 
 let checkedThisLaunch = false;
+let checkedAt = 0; // when the id was last read from SoundCloud's site
+const RECHECK_MS = 5 * 60 * 1000;
 
 async function getClientId(refresh = false) {
   if (!clientId && !refresh) clientId = store.get('scClientId') || null;
@@ -146,6 +148,7 @@ async function getClientId(refresh = false) {
     clientIdPromise = discoverClientId()
       .then((id) => {
         clientId = id;
+        checkedAt = Date.now();
         store.set('scClientId', id);
         return id;
       })
@@ -210,16 +213,17 @@ const withClientId = (url, id) =>
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function request(pathOrUrl, opts = {}) {
-  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0 } = opts;
+  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0, signedInOnly = false } = opts;
   const again = (patch) => request(pathOrUrl, { ...opts, method, auth, retry, verified, viaPage, partition, attempt, ...patch });
   const id = await getClientId();
   const url = withClientId(pathOrUrl.startsWith('http') ? pathOrUrl : API + pathOrUrl, id);
   // SoundCloud changes its public client id now and then; sign-ins made with
   // the new one are refused with the old one. Fetch the current id and retry.
+  // A failed check throws: it must not look like "the sign-in was refused".
   const retryWithFreshId = async () => {
-    if (!retry) return null;
-    const fresh = await getClientId(true).catch(() => id);
-    return fresh !== id ? again({ retry: false }) : null;
+    if (!retry) return undefined; // not null: that is a real answer (empty body)
+    const fresh = clientId !== id || Date.now() - checkedAt < RECHECK_MS ? clientId : await getClientId(true);
+    return fresh !== id ? again({ retry: false }) : undefined;
   };
   const headers = { 'User-Agent': ua(), Accept: 'application/json, text/plain, */*' };
   const token = auth ? await getToken(partition) : null;
@@ -274,7 +278,7 @@ async function request(pathOrUrl, opts = {}) {
     }
     if (res.status === 403) {
       const r = await retryWithFreshId();
-      if (r !== null) return r;
+      if (r !== undefined) return r;
     }
     const err = new Error(`SoundCloud returned ${res.status}`);
     err.status = res.status;
@@ -282,9 +286,9 @@ async function request(pathOrUrl, opts = {}) {
   }
   if (res.status === 401) {
     const r = await retryWithFreshId();
-    if (r !== null) return r;
+    if (r !== undefined) return r;
     // Same id, so the sign-in itself was refused: still show public pages.
-    if (token && !isWrite) return again({ auth: false, retry: false });
+    if (token && !isWrite && !signedInOnly) return again({ auth: false, retry: false });
   }
   if (res.status < 200 || res.status > 299) {
     const err = new Error(`SoundCloud returned ${res.status}`);
@@ -757,7 +761,8 @@ const methods = {
 
   async addToPlaylist(playlistId, trackId) {
     if (!(await getToken())) throw new Error('Sign in to edit playlists');
-    const p = await request(`/playlists/${playlistId}?representation=full`);
+    // The whole list is saved back, so never read it signed out: songs could be missing.
+    const p = await request(`/playlists/${playlistId}?representation=full`, { signedInOnly: true });
     const ids = (p.tracks || []).map((t) => t.id);
     if (ids.includes(trackId)) return { already: true, title: p.title };
     if (ids.length >= 500) throw new Error('This playlist is full (500 tracks)');

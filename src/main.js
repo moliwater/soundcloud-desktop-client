@@ -1300,6 +1300,8 @@ ipcMain.handle('auth:login', async (e) => {
   // Signing in again to an account whose session expired re-uses its slot.
   const current = accounts().find((a) => a.partition === scapi.activePartition());
   if (current) {
+    // A refused sign-in leaves its cookie behind, and the sign-in window closes as soon as it sees one.
+    if (!(await scapi.whoAmI(current.partition).catch(() => true))) await scapi.logout(current.partition);
     const ok = await openLogin(current.partition);
     if (ok) refreshAccountInfo();
     return ok;
