@@ -87,7 +87,8 @@ function prepare(partition) {
 }
 
 // Set by the main process: shows SoundCloud's "are you human" check in a
-// window and resolves true once it is passed.
+// window and resolves true once it is passed. Its third argument says whether
+// the user asked for this (a like, a comment), not just a page loading.
 let challengeHandler = null;
 const onChallenge = (fn) => {
   challengeHandler = fn;
@@ -129,6 +130,8 @@ async function discoverClientId() {
 }
 
 let checkedThisLaunch = false;
+let checkedAt = 0; // when the id was last read from SoundCloud's site
+const RECHECK_MS = 5 * 60 * 1000;
 
 async function getClientId(refresh = false) {
   if (!clientId && !refresh) clientId = store.get('scClientId') || null;
@@ -146,6 +149,7 @@ async function getClientId(refresh = false) {
     clientIdPromise = discoverClientId()
       .then((id) => {
         clientId = id;
+        checkedAt = Date.now();
         store.set('scClientId', id);
         return id;
       })
@@ -207,19 +211,22 @@ async function send(partition, url, init, viaPage) {
 const withClientId = (url, id) =>
   /[?&]client_id=/.test(url) ? url.replace(/([?&])client_id=[^&#]*/, `$1client_id=${id}`) : url + (url.includes('?') ? '&' : '?') + `client_id=${id}`;
 
+let historyPausedUntil = 0; // see recordPlay
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function request(pathOrUrl, opts = {}) {
-  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0 } = opts;
+  const { method = 'GET', body, form, auth = true, retry = true, verified = false, viaPage = false, partition = active, attempt = 0, signedInOnly = false, background = false } = opts;
   const again = (patch) => request(pathOrUrl, { ...opts, method, auth, retry, verified, viaPage, partition, attempt, ...patch });
   const id = await getClientId();
   const url = withClientId(pathOrUrl.startsWith('http') ? pathOrUrl : API + pathOrUrl, id);
   // SoundCloud changes its public client id now and then; sign-ins made with
   // the new one are refused with the old one. Fetch the current id and retry.
+  // A failed check throws: it must not look like "the sign-in was refused".
   const retryWithFreshId = async () => {
-    if (!retry) return null;
-    const fresh = await getClientId(true).catch(() => id);
-    return fresh !== id ? again({ retry: false }) : null;
+    if (!retry) return undefined; // not null: that is a real answer (empty body)
+    const fresh = clientId !== id || Date.now() - checkedAt < RECHECK_MS ? clientId : await getClientId(true);
+    return fresh !== id ? again({ retry: false }) : undefined;
   };
   const headers = { 'User-Agent': ua(), Accept: 'application/json, text/plain, */*' };
   const token = auth ? await getToken(partition) : null;
@@ -264,17 +271,20 @@ async function request(pathOrUrl, opts = {}) {
     const m = res.text.match(/https:\\?\/\\?\/[a-z0-9.-]*captcha-delivery\.com[^"\s]*/i);
     if (m) {
       const captcha = m[0].replace(/\\\//g, '/');
-      if (!verified && challengeHandler && (await challengeHandler(partition, captcha))) {
+      // "t=bv" is a plain block: its page has no check that could be passed.
+      const refused = /[?&]t=bv(&|$)/.test(captcha);
+      if (!refused && !verified && !background && challengeHandler && (await challengeHandler(partition, captcha, isWrite))) {
+        historyPausedUntil = 0;
         return again({ verified: true });
       }
-      const err = new Error(`SoundCloud returned ${res.status} [BLOCKED]`);
+      const err = new Error(`SoundCloud returned ${res.status} [${refused ? 'REFUSED' : 'BLOCKED'}]`);
       err.status = res.status;
       err.code = 'BLOCKED';
       throw err;
     }
     if (res.status === 403) {
       const r = await retryWithFreshId();
-      if (r !== null) return r;
+      if (r !== undefined) return r;
     }
     const err = new Error(`SoundCloud returned ${res.status}`);
     err.status = res.status;
@@ -282,9 +292,9 @@ async function request(pathOrUrl, opts = {}) {
   }
   if (res.status === 401) {
     const r = await retryWithFreshId();
-    if (r !== null) return r;
+    if (r !== undefined) return r;
     // Same id, so the sign-in itself was refused: still show public pages.
-    if (token && !isWrite) return again({ auth: false, retry: false });
+    if (token && !isWrite && !signedInOnly) return again({ auth: false, retry: false });
   }
   if (res.status < 200 || res.status > 299) {
     const err = new Error(`SoundCloud returned ${res.status}`);
@@ -757,7 +767,8 @@ const methods = {
 
   async addToPlaylist(playlistId, trackId) {
     if (!(await getToken())) throw new Error('Sign in to edit playlists');
-    const p = await request(`/playlists/${playlistId}?representation=full`);
+    // The whole list is saved back, so never read it signed out: songs could be missing.
+    const p = await request(`/playlists/${playlistId}?representation=full`, { signedInOnly: true });
     const ids = (p.tracks || []).map((t) => t.id);
     if (ids.includes(trackId)) return { already: true, title: p.title };
     if (ids.length >= 500) throw new Error('This playlist is full (500 tracks)');
@@ -778,8 +789,12 @@ const methods = {
   },
 
   async recordPlay(trackId) {
-    if (!(await getToken())) return;
-    await request('/me/play-history', { method: 'POST', body: { track_urn: `soundcloud:tracks:${trackId}` } }).catch(() => {});
+    if (Date.now() < historyPausedUntil || !(await getToken())) return;
+    // Nobody clicked anything, so never open the check window for this, and
+    // stop for a while when blocked: refused requests keep the block going.
+    await request('/me/play-history', { method: 'POST', body: { track_urn: `soundcloud:tracks:${trackId}` }, background: true }).catch((e) => {
+      if (e.code === 'BLOCKED') historyPausedUntil = Date.now() + 30 * 60 * 1000;
+    });
   },
 };
 
